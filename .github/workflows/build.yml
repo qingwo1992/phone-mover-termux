@@ -1,0 +1,32 @@
+name: build-phone-mover
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Format check
+        run: test -z "$(gofmt -l main.go internal/encryptcore/*.go)"
+      - name: Build Android arm64
+        env:
+          GOOS: android
+          GOARCH: arm64
+          CGO_ENABLED: 0
+        run: go build -trimpath -ldflags='-s -w' -o phone-mover-android-arm64 .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phone-mover-android-arm64
+          path: phone-mover-android-arm64
