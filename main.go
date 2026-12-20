@@ -168,12 +168,67 @@ func (c *client) waitTask(remotePath, remoteName string, timeout time.Duration) 
 	return errors.New("OpenList upload task timeout")
 }
 
+func (c *client) verify(remotePath string, plainSize int64) error {
+	out, err := c.jsonRequest(http.MethodPost, "/api/fs/get", map[string]string{"path": remotePath, "password": ""})
+	if err != nil {
+		return err
+	}
+	if out.Code != 200 {
+		return fmt.Errorf("remote file lookup failed: %s", out.Message)
+	}
+	var meta struct {
+		Size   int64  `json:"size"`
+		RawURL string `json:"raw_url"`
+		URL    string `json:"url"`
+	}
+	if err := json.Unmarshal(out.Data, &meta); err != nil {
+		return err
+	}
+	if meta.Size != plainSize+32 {
+		return fmt.Errorf("remote size mismatch: got %d, want %d", meta.Size, plainSize+32)
+	}
+	downloadURL := meta.RawURL
+	if downloadURL == "" {
+		downloadURL = meta.URL
+	}
+	if downloadURL == "" {
+		return errors.New("remote metadata did not provide a download URL")
+	}
+	req, err := http.NewRequest(http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", c.token)
+	req.Header.Set("Range", "bytes=0-31")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	header := make([]byte, 32)
+	if _, err := io.ReadFull(resp.Body, header); err != nil {
+		return err
+	}
+	if string(header[:6]) != "AECTR2" || header[6] != 2 {
+		return errors.New("remote header is not AECTR2 version 2")
+	}
+	encodedSize := int64(0)
+	for _, b := range header[24:32] {
+		encodedSize = encodedSize<<8 | int64(b)
+	}
+	if encodedSize != plainSize {
+		return fmt.Errorf("remote header plain size mismatch: got %d, want %d", encodedSize, plainSize)
+	}
+	return nil
+}
+
 func main() {
-	if len(os.Args) < 2 || os.Args[1] != "upload" {
-		fmt.Fprintln(os.Stderr, "usage: phone-mover upload --input FILE --base-url URL --username USER --password-file FILE --remote-path PATH")
+	if len(os.Args) < 2 || (os.Args[1] != "upload" && os.Args[1] != "verify") {
+		fmt.Fprintln(os.Stderr, "usage: phone-mover upload|verify ...")
 		os.Exit(2)
 	}
-	fs := flag.NewFlagSet("upload", flag.ExitOnError)
+	command := os.Args[1]
+	fs := flag.NewFlagSet(command, flag.ExitOnError)
 	input := fs.String("input", "", "local file")
 	base := fs.String("base-url", "", "OpenList base URL")
 	username := fs.String("username", "", "OpenList username")
@@ -183,7 +238,7 @@ func main() {
 	remote := fs.String("remote-path", "", "remote destination path")
 	wait := fs.Duration("task-timeout", 30*time.Minute, "upload task timeout")
 	fs.Parse(os.Args[2:])
-	if *input == "" || *base == "" || *username == "" || *passwordFile == "" || *remote == "" {
+	if *base == "" || *username == "" || *passwordFile == "" || *remote == "" || (command == "upload" && (*input == "" || *encryptionPasswordFile == "")) {
 		fs.Usage()
 		os.Exit(2)
 	}
@@ -207,6 +262,19 @@ func main() {
 	if err := c.login(password); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+	if command == "verify" {
+		info, err := os.Stat(*input)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := c.verify(*remote, info.Size()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Printf("remote_verified path=%s plain_bytes=%d encrypted_bytes=%d\n", *remote, info.Size(), info.Size()+32)
+		return
 	}
 	encryptionPassword, err := readSecret(*encryptionPasswordFile)
 	if err != nil {
