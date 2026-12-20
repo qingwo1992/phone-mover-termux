@@ -76,5 +76,11 @@ Useful flags include
 * `--no-wait` to return after multipart upload completes
 * `--verify-remote=false` to skip the post-poll AECTR2 range check
 
+Termux installations without a usable `/etc/resolv.conf` use `223.5.5.5` and
+`8.8.8.8` for hostname resolution. Set `PHONE_MOVER_DNS` to a comma-separated
+list of literal IPv4 or IPv6 addresses, with an optional port, when the network
+requires different DNS servers. Hostnames are rejected. These explicit DNS
+queries bypass Android Private DNS and split-DNS settings.
+
 No `--base-url`, OpenList username, OpenList password, or OpenList login flags
 are supported. The old OpenList task polling flow is not used.

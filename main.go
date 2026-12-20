@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -165,26 +167,43 @@ func printUploadProgress(progress direct139.UploadProgress) {
 // Termux installations have no /etc/resolv.conf and Go then tries the unusable
 // loopback resolver at [::1]:53. The resolver list can be overridden with the
 // comma-separated PHONE_MOVER_DNS environment variable.
-func termuxHTTPClient() *http.Client {
-	servers := configuredDNSServers()
+func termuxHTTPClient() (*http.Client, error) {
+	servers, err := configuredDNSServers()
+	if err != nil {
+		return nil, err
+	}
+	var nextDNSServer uint32
 	resolver := &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dialDNSServer(ctx, network, servers)
+			return dialDNSServer(ctx, network, servers, &nextDNSServer)
 		},
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	baseTransport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, fmt.Errorf("http.DefaultTransport is not an *http.Transport")
+	}
+	transport := baseTransport.Clone()
+	// Clone initializes bundled HTTP/2 before returning. Its dialer does not
+	// inherit Transport.DialContext, so keep this client on HTTP/1.1 where every
+	// connection uses the resolver above.
+	transport.ForceAttemptHTTP2 = false
+	transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	if transport.TLSClientConfig != nil {
+		transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	}
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Resolver: resolver}
 	transport.DialContext = dialer.DialContext
-	return &http.Client{Transport: transport, Timeout: 10 * time.Minute}
+	return &http.Client{Transport: transport, Timeout: 10 * time.Minute}, nil
 }
 
-func configuredDNSServers() []string {
+func configuredDNSServers() ([]string, error) {
 	value := strings.TrimSpace(os.Getenv("PHONE_MOVER_DNS"))
 	if value == "" {
 		value = "223.5.5.5,8.8.8.8"
 	}
 	servers := make([]string, 0, 2)
+	invalid := make([]string, 0)
 	for _, item := range strings.Split(value, ",") {
 		item = strings.TrimSpace(item)
 		if item == "" {
@@ -192,35 +211,50 @@ func configuredDNSServers() []string {
 		}
 		host, port, err := net.SplitHostPort(item)
 		if err != nil {
-			host = item
-			port = "53"
+			if strings.HasPrefix(item, "[") && strings.HasSuffix(item, "]") {
+				host = strings.TrimSuffix(strings.TrimPrefix(item, "["), "]")
+				port = "53"
+			} else if net.ParseIP(item) != nil {
+				host = item
+				port = "53"
+			} else {
+				invalid = append(invalid, item)
+				continue
+			}
 		}
 		if net.ParseIP(host) == nil {
+			invalid = append(invalid, item)
 			continue
 		}
 		portNumber, err := strconv.Atoi(port)
 		if err != nil || portNumber < 1 || portNumber > 65535 {
+			invalid = append(invalid, item)
 			continue
 		}
 		servers = append(servers, net.JoinHostPort(host, strconv.Itoa(portNumber)))
 	}
-	if len(servers) == 0 {
-		return []string{"223.5.5.5:53", "8.8.8.8:53"}
+	if len(invalid) > 0 {
+		return nil, fmt.Errorf("PHONE_MOVER_DNS accepts literal IP addresses with optional ports, invalid entry %q", invalid[0])
 	}
-	return servers
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("PHONE_MOVER_DNS has no DNS servers")
+	}
+	return servers, nil
 }
 
-func dialDNSServer(ctx context.Context, network string, servers []string) (net.Conn, error) {
+func dialDNSServer(ctx context.Context, network string, servers []string, next *uint32) (net.Conn, error) {
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("no DNS servers configured")
+	}
 	var lastErr error
-	for _, server := range servers {
+	start := int(atomic.AddUint32(next, 1)-1) % len(servers)
+	for offset := range servers {
+		server := servers[(start+offset)%len(servers)]
 		connection, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, server)
 		if err == nil {
 			return connection, nil
 		}
 		lastErr = err
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no DNS servers configured")
 	}
 	return nil, lastErr
 }
@@ -278,10 +312,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	httpClient, err := termuxHTTPClient()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	client, err := direct139.New(direct139.Config{
 		Authorization:     authValue,
 		PersonalCloudHost: *personalCloudHost,
-		HTTPClient:        termuxHTTPClient(),
+		HTTPClient:        httpClient,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
