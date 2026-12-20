@@ -290,7 +290,7 @@ func uploadParts(ctx context.Context, httpClient *http.Client, content io.Reader
 			progress(UploadProgress{
 				Phase:         "uploading",
 				PartNumber:    want.PartNumber,
-				BytesUploaded: want.PartOffset + want.PartSize,
+				BytesUploaded: want.ParallelHashCtx.PartOffset + want.PartSize,
 				TotalBytes:    totalBytes,
 			})
 		}
