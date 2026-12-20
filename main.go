@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -184,14 +183,6 @@ func termuxHTTPClient() (*http.Client, error) {
 		return nil, fmt.Errorf("http.DefaultTransport is not an *http.Transport")
 	}
 	transport := baseTransport.Clone()
-	// Clone initializes bundled HTTP/2 before returning. Its dialer does not
-	// inherit Transport.DialContext, so keep this client on HTTP/1.1 where every
-	// connection uses the resolver above.
-	transport.ForceAttemptHTTP2 = false
-	transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
-	if transport.TLSClientConfig != nil {
-		transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
-	}
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Resolver: resolver}
 	transport.DialContext = dialer.DialContext
 	return &http.Client{Transport: transport, Timeout: 10 * time.Minute}, nil
