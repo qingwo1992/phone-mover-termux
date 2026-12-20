@@ -76,6 +76,57 @@ Useful flags include
 * `--no-wait` to return after multipart upload completes
 * `--verify-remote=false` to skip the post-poll AECTR2 range check
 
+## Batch upload
+
+`batch` reads a JSON task definition and executes tasks one at a time. Each
+task uses the same encryption, direct 139 upload, remote polling, and optional
+remote verification flow as `upload`. A failed task is reported and the next
+task still runs. The command exits with status `1` when any task fails.
+
+Credentials and the encryption password are supplied through the existing
+protected files. They are not accepted in the task definition.
+
+```sh
+phone-mover batch \
+  --tasks ./phone-mover-tasks.json \
+  --storage-config "$HOME/.config/phone-mover/139-storage.json" \
+  --encryption-password-file "$HOME/.config/phone-mover/encryption-password"
+```
+
+The task file can use an object with a `tasks` array, or the array itself.
+Relative `input` paths are resolved from the task file's directory. Duration
+overrides use Go duration strings such as `"10s"` or `"5m"`.
+
+```json
+{
+  "tasks": [
+    {
+      "name": "first-video",
+      "input": "./video-01.mp4",
+      "remote_path": "移动云盘192/encrypt/video-01.bin",
+      "encryption_type": "aesctr",
+      "poll_interval": "1s",
+      "poll_timeout": "30m",
+      "verify_remote": true
+    },
+    {
+      "input": "/data/local/tmp/video-02.mp4",
+      "remote_path": "移动云盘192/encrypt/video-02.bin",
+      "no_wait": true
+    }
+  ]
+}
+```
+
+Top-level flags provide defaults. A task can override `encryption_type`,
+`part_size`, `poll_interval`, `poll_timeout`, `no_wait`, and `verify_remote`.
+Successful task records and one final `batch_summary` line are written to
+stdout. Progress and failed-task details are written to stderr.
+
+On Termux, `termux-upload.sh INPUT REMOTE_PATH` keeps the single-upload
+shortcut. `termux-upload.sh batch TASKS_JSON` uses the same protected config
+files for a batch submission.
+
 The direct-upload client uses `223.5.5.5` and `8.8.8.8` for hostname resolution
 by default, regardless of the device's `/etc/resolv.conf`. Set
 `PHONE_MOVER_DNS` to a comma-separated list of literal IPv4 or IPv6 addresses,

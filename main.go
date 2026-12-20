@@ -257,8 +257,11 @@ func fail(fs *flag.FlagSet, err error) {
 }
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "batch" {
+		os.Exit(runBatchCommand(os.Args[2:]))
+	}
 	if len(os.Args) < 2 || os.Args[1] != "upload" {
-		fmt.Fprintln(os.Stderr, "usage: phone-mover upload [flags]")
+		fmt.Fprintln(os.Stderr, "usage: phone-mover upload|batch [flags]")
 		os.Exit(2)
 	}
 
