@@ -2,39 +2,26 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/qingwo1992/phone-mover-termux/direct139"
 	encryption "github.com/qingwo1992/phone-mover-termux/internal/encryptcore"
 )
 
-type apiResponse struct {
-	Code    int             `json:"code"`
-	Message string          `json:"message"`
-	Data    json.RawMessage `json:"data"`
-}
-
-type uploadTask struct {
-	ID    any    `json:"id"`
-	State int    `json:"state"`
-	Error string `json:"error"`
-}
-
-type client struct {
-	base   string
-	user   string
-	token  string
-	http   *http.Client
-	target string
+type storageConfig struct {
+	Authorization     string `json:"authorization"`
+	PersonalCloudHost string `json:"personal_cloud_host"`
+	PersonalCloudURL  string `json:"personalCloudHost"`
 }
 
 func readSecret(path string) (string, error) {
@@ -42,270 +29,319 @@ func readSecret(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimRight(string(b), "\r\n"), nil
+	value := strings.TrimRight(string(b), "\r\n")
+	if value == "" {
+		return "", fmt.Errorf("secret file %q is empty", path)
+	}
+	return value, nil
 }
 
-func (c *client) jsonRequest(method, endpoint string, body any) (apiResponse, error) {
-	var payload io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return apiResponse{}, err
+func readCredentials(authorizationFile, storageConfigFile string) (authValue, host string, err error) {
+	if authorizationFile != "" && storageConfigFile != "" {
+		return "", "", fmt.Errorf("--authorization-file and --storage-config are mutually exclusive")
+	}
+	if authorizationFile != "" {
+		authValue, err = readSecret(authorizationFile)
+		authValue = strings.TrimSpace(authValue)
+		if err == nil && authValue == "" {
+			err = fmt.Errorf("secret file %q is empty", authorizationFile)
 		}
-		payload = strings.NewReader(string(b))
+		return authValue, "", err
 	}
-	req, err := http.NewRequest(method, c.base+endpoint, payload)
+	if storageConfigFile == "" {
+		return "", "", fmt.Errorf("one of --authorization-file or --storage-config is required")
+	}
+	b, err := os.ReadFile(storageConfigFile)
 	if err != nil {
-		return apiResponse{}, err
+		return "", "", err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.token != "" {
-		req.Header.Set("Authorization", c.token)
+	var config storageConfig
+	if err := json.Unmarshal(b, &config); err != nil {
+		return "", "", fmt.Errorf("read storage config: %w", err)
 	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return apiResponse{}, err
+	config.Authorization = strings.TrimSpace(config.Authorization)
+	if config.Authorization == "" {
+		return "", "", fmt.Errorf("storage config %q has no authorization", storageConfigFile)
 	}
-	defer resp.Body.Close()
-	var out apiResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return apiResponse{}, fmt.Errorf("HTTP %s: %w", resp.Status, err)
+	host = strings.TrimSpace(config.PersonalCloudHost)
+	if host == "" {
+		host = strings.TrimSpace(config.PersonalCloudURL)
 	}
-	if resp.StatusCode >= 400 {
-		return apiResponse{}, fmt.Errorf("HTTP %s: %s", resp.Status, out.Message)
-	}
-	return out, nil
+	return config.Authorization, host, nil
 }
 
-func (c *client) login(password string) error {
-	out, err := c.jsonRequest(http.MethodPost, "/api/auth/login", map[string]string{
-		"username": c.user,
-		"password": password,
-	})
+// writeSecretAtomically updates a credential file without exposing its value
+// in output or leaving a partially written replacement after an interruption.
+func writeSecretAtomically(path, value string) error {
+	dir := filepath.Dir(path)
+	temporary, err := os.CreateTemp(dir, ".phone-mover-secret-*")
 	if err != nil {
 		return err
 	}
-	if out.Code != 200 {
-		return fmt.Errorf("OpenList login rejected: %s", out.Message)
-	}
-	var data struct {
-		Token string `json:"token"`
-	}
-	if err := json.Unmarshal(out.Data, &data); err != nil {
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if err := temporary.Chmod(0o600); err != nil {
+		_ = temporary.Close()
 		return err
 	}
-	if data.Token == "" {
-		return errors.New("OpenList login returned an empty token")
+	if _, err := io.WriteString(temporary, value+"\n"); err != nil {
+		_ = temporary.Close()
+		return err
 	}
-	c.token = data.Token
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(temporaryPath, path); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
+}
+
+func updateStorageConfigAuthorization(path, authorization string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var config map[string]any
+	if err := json.Unmarshal(b, &config); err != nil {
+		return fmt.Errorf("read storage config: %w", err)
+	}
+	config["authorization"] = authorization
+	updated, err := json.MarshalIndent(config, "", "  ")
+	if err != nil {
+		return fmt.Errorf("write storage config: %w", err)
+	}
+	return writeSecretAtomically(path, string(updated))
+}
+
+func persistAuthorization(path, storageConfigPath, previous, current string) error {
+	if current == "" || current == previous {
+		return nil
+	}
+	if path != "" {
+		return writeSecretAtomically(path, current)
+	}
+	if storageConfigPath != "" {
+		return updateStorageConfigAuthorization(storageConfigPath, current)
+	}
 	return nil
 }
 
-func (c *client) upload(path, remotePath string, r io.Reader, size int64) error {
-	req, err := http.NewRequest(http.MethodPut, c.base+"/api/fs/put", r)
-	if err != nil {
-		return err
+func printUploadProgress(progress direct139.UploadProgress) {
+	if progress.TotalBytes > 0 && progress.PartNumber > 0 && progress.Parts > 0 {
+		fmt.Fprintf(
+			os.Stderr,
+			"status=upload phase=%s part=%d/%d bytes=%d/%d\n",
+			progress.Phase,
+			progress.PartNumber,
+			progress.Parts,
+			progress.BytesUploaded,
+			progress.TotalBytes,
+		)
+		return
 	}
-	req.ContentLength = size
-	req.Header.Set("Authorization", c.token)
-	// OpenList expects slash-separated virtual paths. Escape each segment while
-	// keeping separators intact, matching the existing Python mover behavior.
-	parts := strings.Split(remotePath, "/")
-	for i := range parts {
-		parts[i] = url.PathEscape(parts[i])
+	if progress.TotalBytes > 0 && progress.PartNumber > 0 {
+		fmt.Fprintf(
+			os.Stderr,
+			"status=upload phase=%s part=%d bytes=%d/%d\n",
+			progress.Phase,
+			progress.PartNumber,
+			progress.BytesUploaded,
+			progress.TotalBytes,
+		)
+		return
 	}
-	req.Header.Set("File-Path", strings.Join(parts, "/"))
-	req.Header.Set("As-Task", "true")
-	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	var out apiResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return fmt.Errorf("upload HTTP %s: %w", resp.Status, err)
-	}
-	if resp.StatusCode >= 400 || out.Code != 200 {
-		return fmt.Errorf("OpenList upload rejected: HTTP %s, %s", resp.Status, out.Message)
-	}
-	_ = path
-	return nil
+	fmt.Fprintf(os.Stderr, "status=upload phase=%s\n", progress.Phase)
 }
 
-func (c *client) waitTask(remotePath, remoteName string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		for _, endpoint := range []string{"/api/task/upload/undone", "/api/task/upload/done"} {
-			out, err := c.jsonRequest(http.MethodGet, endpoint, nil)
-			if err != nil {
-				return err
-			}
-			var tasks []json.RawMessage
-			if err := json.Unmarshal(out.Data, &tasks); err != nil {
-				continue
-			}
-			for _, rawTask := range tasks {
-				// The API task object is version-dependent, so match its JSON text
-				// against the destination path before accepting a state.
-				if !strings.Contains(string(rawTask), remotePath) && !strings.Contains(string(rawTask), remoteName) {
-					continue
-				}
-				var task uploadTask
-				if err := json.Unmarshal(rawTask, &task); err != nil {
-					continue
-				}
-				if task.State == 2 {
-					return nil
-				}
-				if task.State >= 4 && task.State <= 7 {
-					return fmt.Errorf("OpenList upload task failed: %s", task.Error)
-				}
-			}
-		}
-		time.Sleep(5 * time.Second)
-	}
-	return errors.New("OpenList upload task timeout")
-}
-
-func (c *client) verify(remotePath string, plainSize int64) error {
-	out, err := c.jsonRequest(http.MethodPost, "/api/fs/get", map[string]string{"path": remotePath, "password": ""})
-	if err != nil {
-		return err
-	}
-	if out.Code != 200 {
-		return fmt.Errorf("remote file lookup failed: %s", out.Message)
-	}
-	var meta struct {
-		Size   int64  `json:"size"`
-		RawURL string `json:"raw_url"`
-		URL    string `json:"url"`
-	}
-	if err := json.Unmarshal(out.Data, &meta); err != nil {
-		return err
-	}
-	if meta.Size != plainSize+32 {
-		return fmt.Errorf("remote size mismatch: got %d, want %d", meta.Size, plainSize+32)
-	}
-	downloadURL := meta.RawURL
-	if downloadURL == "" {
-		downloadURL = meta.URL
-	}
-	if downloadURL == "" {
-		return errors.New("remote metadata did not provide a download URL")
-	}
-	req, err := http.NewRequest(http.MethodGet, downloadURL, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", c.token)
-	req.Header.Set("Range", "bytes=0-31")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	header := make([]byte, 32)
-	if _, err := io.ReadFull(resp.Body, header); err != nil {
-		return err
-	}
-	if string(header[:6]) != "AECTR2" || header[6] != 2 {
-		return errors.New("remote header is not AECTR2 version 2")
-	}
-	encodedSize := int64(0)
-	for _, b := range header[24:32] {
-		encodedSize = encodedSize<<8 | int64(b)
-	}
-	if encodedSize != plainSize {
-		return fmt.Errorf("remote header plain size mismatch: got %d, want %d", encodedSize, plainSize)
-	}
-	return nil
+func fail(fs *flag.FlagSet, err error) {
+	fmt.Fprintln(os.Stderr, err)
+	fs.Usage()
+	os.Exit(2)
 }
 
 func main() {
-	if len(os.Args) < 2 || (os.Args[1] != "upload" && os.Args[1] != "verify") {
-		fmt.Fprintln(os.Stderr, "usage: phone-mover upload|verify ...")
+	if len(os.Args) < 2 || os.Args[1] != "upload" {
+		fmt.Fprintln(os.Stderr, "usage: phone-mover upload [flags]")
 		os.Exit(2)
 	}
-	command := os.Args[1]
-	fs := flag.NewFlagSet(command, flag.ExitOnError)
-	input := fs.String("input", "", "local file")
-	base := fs.String("base-url", "", "OpenList base URL")
-	username := fs.String("username", "", "OpenList username")
-	passwordFile := fs.String("password-file", "", "file containing OpenList password")
-	encryptionPasswordFile := fs.String("encryption-password-file", "", "file containing content encryption password")
+
+	fs := flag.NewFlagSet("upload", flag.ExitOnError)
+	fs.SetOutput(os.Stderr)
+	input := fs.String("input", "", "local plaintext file")
+	authorizationFile := fs.String("authorization-file", "", "file containing the 139 Basic authorization value")
+	storageConfigFile := fs.String("storage-config", "", "JSON file containing authorization and optional personal_cloud_host")
+	personalCloudHost := fs.String("personal-cloud-host", "", "optional 139 personal cloud API host")
+	remotePath := fs.String("remote-path", "", "destination path below the 139 personal cloud root")
+	encryptionPasswordFile := fs.String("encryption-password-file", "", "file containing the content encryption password")
 	encryptionType := fs.String("encryption-type", "aesctr", "aesctr, chacha20, or rc4md5")
-	remote := fs.String("remote-path", "", "remote destination path")
-	wait := fs.Duration("task-timeout", 30*time.Minute, "upload task timeout")
+	partSize := fs.Int64("part-size", 0, "139 upload part size in bytes, or 0 for the adaptive default")
+	pollInterval := fs.Duration("poll-interval", time.Second, "interval between remote status polls")
+	pollTimeout := fs.Duration("poll-timeout", 30*time.Minute, "maximum time to wait for the remote file")
+	noWait := fs.Bool("no-wait", false, "return after upload without polling the remote file")
+	verifyRemote := fs.Bool("verify-remote", true, "read and verify the remote AECTR2 header after polling")
 	fs.Parse(os.Args[2:])
-	usernameFile := fs.String("username-file", "", "file containing OpenList username")
-	if *base == "" || (*username == "" && *usernameFile == "") || *passwordFile == "" || *remote == "" || (command == "upload" && (*input == "" || *encryptionPasswordFile == "")) {
-		fs.Usage()
-		os.Exit(2)
+
+	if *input == "" || *remotePath == "" || *encryptionPasswordFile == "" {
+		fail(fs, fmt.Errorf("--input, --remote-path, and --encryption-password-file are required"))
 	}
-	if *usernameFile != "" {
-		*username, err = readSecret(*usernameFile)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
+	if *partSize < 0 {
+		fail(fs, fmt.Errorf("--part-size cannot be negative"))
 	}
-	password, err := readSecret(*passwordFile)
+	if *pollInterval <= 0 {
+		fail(fs, fmt.Errorf("--poll-interval must be positive"))
+	}
+	if *pollTimeout < 0 {
+		fail(fs, fmt.Errorf("--poll-timeout cannot be negative"))
+	}
+
+	authValue, configHost, err := readCredentials(*authorizationFile, *storageConfigFile)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	file, err := os.Open(*input)
+	if *personalCloudHost == "" {
+		*personalCloudHost = configHost
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	client, err := direct139.New(direct139.Config{
+		Authorization:     authValue,
+		PersonalCloudHost: *personalCloudHost,
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	defer file.Close()
-	info, err := file.Stat()
+	parentID, name, err := client.ResolvePath(ctx, *remotePath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	c := &client{base: strings.TrimRight(*base, "/"), user: *username, http: &http.Client{Timeout: 10 * time.Minute}}
-	if err := c.login(password); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	if err := persistAuthorization(*authorizationFile, *storageConfigFile, authValue, client.Authorization()); err != nil {
+		fmt.Fprintf(os.Stderr, "persist refreshed authorization: %v\n", err)
 		os.Exit(1)
 	}
-	if command == "verify" {
-		info, err := os.Stat(*input)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		if err := c.verify(*remote, info.Size()); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		fmt.Printf("remote_verified path=%s plain_bytes=%d encrypted_bytes=%d\n", *remote, info.Size(), info.Size()+32)
-		return
-	}
+	fmt.Fprintf(os.Stderr, "status=resolved remote_path=%q\n", *remotePath)
+
 	encryptionPassword, err := readSecret(*encryptionPasswordFile)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	enc, err := encryption.NewLatestContentEncryptor(encryptionPassword, *encryptionType, info.Size())
+	inputFile, err := os.Open(*input)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	stream, err := enc.EncryptReader(bufio.NewReader(file), 0)
+	defer inputFile.Close()
+	info, err := inputFile.Stat()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if err := c.upload(filepath.Base(*input), *remote, stream, enc.Meta.CiphertextSize); err != nil {
+	if !info.Mode().IsRegular() {
+		fmt.Fprintf(os.Stderr, "input is not a regular file: %q\n", *input)
+		os.Exit(1)
+	}
+
+	encryptor, err := encryption.NewLatestContentEncryptor(encryptionPassword, *encryptionType, info.Size())
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if err := c.waitTask(*remote, filepath.Base(*remote), *wait); err != nil {
+	temporary, err := os.CreateTemp("", "phone-mover-cipher-*")
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Printf("uploaded_and_task_completed file=%s plain_bytes=%d encrypted_bytes=%d\n", *input, info.Size(), enc.Meta.CiphertextSize)
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	defer temporary.Close()
+	if err := temporary.Chmod(0o600); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	stream, err := encryptor.EncryptReader(bufio.NewReader(inputFile), 0)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	written, err := io.Copy(temporary, stream)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if written != encryptor.Meta.CiphertextSize {
+		fmt.Fprintf(os.Stderr, "encrypted size mismatch: got %d, want %d\n", written, encryptor.Meta.CiphertextSize)
+		os.Exit(1)
+	}
+	if err := temporary.Sync(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	hash, ciphertextSize, err := direct139.HashReader(temporary)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Fprintf(os.Stderr, "status=encrypted plain_bytes=%d encrypted_bytes=%d\n", info.Size(), ciphertextSize)
+
+	result, err := client.Upload(ctx, direct139.UploadOptions{
+		ParentFileID: parentID,
+		Name:         name,
+		ContentSize:  ciphertextSize,
+		ContentHash:  hash,
+		Content:      temporary,
+		PartSize:     *partSize,
+		Progress:     printUploadProgress,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := persistAuthorization(*authorizationFile, *storageConfigFile, authValue, client.Authorization()); err != nil {
+		fmt.Fprintf(os.Stderr, "persist refreshed authorization: %v\n", err)
+		os.Exit(1)
+	}
+
+	if *noWait {
+		fmt.Printf("uploaded path=%q plain_bytes=%d encrypted_bytes=%d already_exist=%t\n", *remotePath, info.Size(), ciphertextSize, result.AlreadyExist)
+		return
+	}
+	remoteFile, err := client.WaitForFile(ctx, parentID, result.FileName, direct139.PollOptions{
+		Interval: *pollInterval,
+		Timeout:  *pollTimeout,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	verified := false
+	verificationType := strings.ToLower(strings.TrimSpace(*encryptionType))
+	verificationType = strings.NewReplacer("-", "", "_", "").Replace(verificationType)
+	if *verifyRemote && verificationType == "aesctr" {
+		if err := client.VerifyRemote(ctx, remoteFile, info.Size()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		verified = true
+	} else if *verifyRemote {
+		fmt.Fprintln(os.Stderr, "status=remote_verify_skipped reason=header-check-supports-aesctr-only")
+	}
+	if err := persistAuthorization(*authorizationFile, *storageConfigFile, authValue, client.Authorization()); err != nil {
+		fmt.Fprintf(os.Stderr, "persist refreshed authorization: %v\n", err)
+		os.Exit(1)
+	}
+	if verified {
+		fmt.Printf("uploaded_and_verified path=%q plain_bytes=%d encrypted_bytes=%d already_exist=%t\n", *remotePath, info.Size(), ciphertextSize, result.AlreadyExist)
+		return
+	}
+	fmt.Printf("uploaded_and_visible path=%q plain_bytes=%d encrypted_bytes=%d already_exist=%t\n", *remotePath, info.Size(), ciphertextSize, result.AlreadyExist)
 }

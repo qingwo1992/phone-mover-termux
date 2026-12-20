@@ -19,7 +19,9 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Format check
-        run: test -z "$(gofmt -l main.go internal/encryptcore/*.go)"
+        run: test -z "$(gofmt -l main.go direct139/*.go internal/encryptcore/*.go)"
+      - name: Test
+        run: go test ./...
       - name: Build Android arm64
         env:
           GOOS: android

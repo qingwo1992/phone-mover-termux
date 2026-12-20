@@ -1,30 +1,80 @@
 # phone-mover
 
-这是 Termux 上运行的 OpenList 流式加密上传程序。它复用了现有 Python mover 中确认过的接口调用方式，并直接使用同一仓库 `alist-encrypt-go/shared/encryptcore` 生成兼容的 V2 `AECTR2` 文件。
+`phone-mover` is a small Termux command-line uploader for 139 Yun personal
+cloud. It encrypts a local file before it leaves the device, uploads directly
+to 139, and can poll the 139 file list until the object is visible. It does not
+log in to or require an OpenList server.
 
-当前版本使用 `NewLatestContentEncryptor` 生成 V2 加密流，默认算法是 `aesctr`。每个上传文件会增加 32 字节 V2 文件头，上传的 `Content-Length` 会按加密后的长度发送。
+The program uses the repository's `encryptcore` V2 content format. The default
+algorithm is `aesctr`, and V2 encrypted objects have a 32-byte header. The
+default `aesctr` header is identified by `AECTR2`.
+The 139 create request receives the exact encrypted byte count and SHA-256
+digest. A temporary encrypted file is used so the digest can be computed before
+the multipart upload without keeping the full object in memory.
 
-编译交叉构建
+## Build for Termux
 
 ```sh
-GOOS=android GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o phone-mover ./
+GOOS=android GOARCH=arm64 CGO_ENABLED=0 \
+  go build -trimpath -ldflags='-s -w' -o phone-mover ./
 adb push phone-mover /data/local/tmp/phone-mover
 ```
 
-Termux 中的调用示例
+## Credentials
+
+139 authorization is the base64 value used after `Basic` by the 139 web client.
+Store it in a file with mode `0600`. The tool never prints authorization values,
+encryption passwords, request headers, or upload URLs.
+
+```sh
+mkdir -p "$HOME/.config/phone-mover"
+chmod 700 "$HOME/.config/phone-mover"
+chmod 600 "$HOME/.config/phone-mover/139-authorization"
+chmod 600 "$HOME/.config/phone-mover/encryption-password"
+```
+
+The `--storage-config` option can be used instead of
+`--authorization-file`. It accepts JSON with an `authorization` property and
+an optional `personal_cloud_host` property. A refreshed authorization is
+written back to the selected credential source with mode `0600`.
+
+```json
+{
+  "authorization": "<base64-authorization>",
+  "personal_cloud_host": "https://yun.139.com"
+}
+```
+
+## Upload
 
 ```sh
 phone-mover upload \
   --input "$1" \
-  --base-url 'http://192.168.1.15:8459' \
-  --username-file "$HOME/.config/phone-mover/username" \
-  --password-file "$HOME/.config/phone-mover/openlist-password" \
+  --authorization-file "$HOME/.config/phone-mover/139-authorization" \
   --encryption-password-file "$HOME/.config/phone-mover/encryption-password" \
-  --remote-path '/移动云盘192/encrypt/example.bin'
+  --remote-path '移动云盘192/encrypt/example.bin'
 ```
 
-远端路径需要由调用脚本按项目约定生成。若需要兼容旧 mover 的文件名规则，可以继续调用仓库中的 `encrypt-tool name`，或后续把 `EncodeName` 接入此程序。
+`--remote-path` is resolved below the 139 personal-cloud root. Intermediate
+folders are listed and created when needed. A leading slash is optional. The
+final path component is the uploaded file name. Path components `.` and `..`
+are rejected after normalization.
 
-密码文件应设置为 `chmod 600`。程序不会打印密码或 Authorization token。
+The command prints a single completion line on stdout. Upload progress and
+remote status lines go to stderr, so a script can capture the completion result
+without exposing credentials. By default it waits for the remote file and
+checks the listed size plus the 32-byte `AECTR2` header with a range request
+when `aesctr` is selected.
 
-也可以使用仓库里的 `termux-upload.sh`。先设置 `OPENLIST_BASE_URL`，然后运行 `./termux-upload.sh INPUT REMOTE_PATH`。
+Useful flags include
+
+* `--storage-config FILE` for a JSON credential/config file
+* `--personal-cloud-host URL` to skip 139 route discovery
+* `--encryption-type aesctr|chacha20|rc4md5`
+* `--part-size BYTES` to override the adaptive 139 part size
+* `--poll-interval DURATION` and `--poll-timeout DURATION`
+* `--no-wait` to return after multipart upload completes
+* `--verify-remote=false` to skip the post-poll AECTR2 range check
+
+No `--base-url`, OpenList username, OpenList password, or OpenList login flags
+are supported. The old OpenList task polling flow is not used.
