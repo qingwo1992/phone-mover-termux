@@ -64,3 +64,14 @@ func TestResolveBatchTaskRejectsInvalidPollDuration(t *testing.T) {
 		t.Fatalf("error = %v, want poll_interval validation", err)
 	}
 }
+
+func TestResolveBatchTaskRejectsRelativePathEscape(t *testing.T) {
+	t.Parallel()
+	_, err := resolveBatchTask(batchTaskDefinition{
+		Input:      "../outside.bin",
+		RemotePath: "encrypt/outside.bin",
+	}, "/tmp/tasks", batchDefaults{})
+	if err == nil || !strings.Contains(err.Error(), "escapes") {
+		t.Fatalf("error = %v, want relative path escape rejection", err)
+	}
+}

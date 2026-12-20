@@ -121,7 +121,23 @@ func resolveBatchTask(definition batchTaskDefinition, baseDir string, defaults b
 		return batchTask{}, fmt.Errorf("input is required")
 	}
 	if !filepath.IsAbs(input) {
-		input = filepath.Join(baseDir, input)
+		resolvedBase, err := filepath.Abs(baseDir)
+		if err != nil {
+			return batchTask{}, fmt.Errorf("resolve task file directory: %w", err)
+		}
+		input = filepath.Join(resolvedBase, input)
+		resolvedInput, err := filepath.Abs(input)
+		if err != nil {
+			return batchTask{}, fmt.Errorf("resolve input: %w", err)
+		}
+		relative, err := filepath.Rel(resolvedBase, resolvedInput)
+		if err != nil {
+			return batchTask{}, fmt.Errorf("check input path: %w", err)
+		}
+		if relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			return batchTask{}, fmt.Errorf("relative input path escapes task file directory")
+		}
+		input = resolvedInput
 	}
 	remotePath := strings.TrimSpace(definition.RemotePath)
 	if remotePath == "" {
@@ -210,6 +226,13 @@ func (runtime *batchRuntime) persistAuthorization() error {
 }
 
 func (runtime *batchRuntime) runTask(ctx context.Context, task batchTask) (outcome batchTaskOutcome, err error) {
+	fileInfo, err := os.Lstat(task.input)
+	if err != nil {
+		return batchTaskOutcome{}, fmt.Errorf("stat input: %w", err)
+	}
+	if fileInfo.Mode()&os.ModeSymlink != 0 {
+		return batchTaskOutcome{}, fmt.Errorf("input must not be a symbolic link")
+	}
 	inputFile, err := os.Open(task.input)
 	if err != nil {
 		return batchTaskOutcome{}, fmt.Errorf("open input: %w", err)
