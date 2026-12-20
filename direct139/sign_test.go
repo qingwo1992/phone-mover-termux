@@ -17,7 +17,7 @@ func TestSignIsDeterministic(t *testing.T) {
 
 func TestParseAuthorization(t *testing.T) {
 	expires := time.Now().Add(2 * time.Hour).UnixMilli()
-	raw := "pc:account:token|x|y|" + formatInt(expires)
+	raw := "pc:account:token|x|y|" + strconv.FormatInt(expires, 10)
 	auth := base64.StdEncoding.EncodeToString([]byte(raw))
 	prefix, account, token, gotExpiry, err := parseAuthorization(auth)
 	if err != nil {
@@ -38,7 +38,7 @@ func TestMakePartInfos(t *testing.T) {
 	}
 	wantSizes := []int64{100, 100, 50}
 	for i, part := range parts {
-		if part.PartNumber != int64(i+1) || part.PartSize != wantSizes[i] || part.PartOffset != int64(i*100) {
+		if part.PartNumber != int64(i+1) || part.PartSize != wantSizes[i] || part.ParallelHashCtx.PartOffset != int64(i*100) {
 			t.Fatalf("part %d = %+v", i, part)
 		}
 	}
