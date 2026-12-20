@@ -61,4 +61,3 @@ func cryptoRandomString(length int) (string, error) {
 	}
 	return string(result), nil
 }
-

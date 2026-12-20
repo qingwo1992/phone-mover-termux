@@ -77,4 +77,3 @@ func (c *Client) VerifyRemote(ctx context.Context, file File, plainSize int64) e
 	}
 	return nil
 }
-

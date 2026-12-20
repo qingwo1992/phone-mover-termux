@@ -52,8 +52,8 @@ type refreshResponse struct {
 }
 
 type partInfo struct {
-	PartNumber      int64          `json:"partNumber"`
-	PartSize        int64          `json:"partSize"`
+	PartNumber      int64           `json:"partNumber"`
+	PartSize        int64           `json:"partSize"`
 	ParallelHashCtx parallelHashCtx `json:"parallelHashCtx"`
 }
 

@@ -67,15 +67,15 @@ type Config struct {
 
 // Client performs direct personal-cloud operations.
 type Client struct {
-	httpClient     *http.Client
-	routeURL       string
-	refreshURL     string
-	host           string
-	authorization  string
-	account        string
-	refreshBefore  time.Duration
-	now            func() time.Time
-	randomString   func(int) (string, error)
+	httpClient    *http.Client
+	routeURL      string
+	refreshURL    string
+	host          string
+	authorization string
+	account       string
+	refreshBefore time.Duration
+	now           func() time.Time
+	randomString  func(int) (string, error)
 }
 
 // UploadOptions describes one encrypted object. ContentHash must be the
@@ -98,11 +98,11 @@ type UploadOptions struct {
 // absolute count for the encrypted object, so callers can render a stable
 // progress bar without seeing credentials or request details.
 type UploadProgress struct {
-	Phase          string
-	PartNumber     int64
-	Parts          int64
-	BytesUploaded  int64
-	TotalBytes     int64
+	Phase         string
+	PartNumber    int64
+	Parts         int64
+	BytesUploaded int64
+	TotalBytes    int64
 }
 
 // ProgressFunc receives best-effort progress notifications. The callback is
@@ -177,7 +177,7 @@ func New(cfg Config) (*Client, error) {
 		authorization: cfg.Authorization,
 		refreshBefore: refreshBefore,
 		now:           now,
-		randomString: randomString,
+		randomString:  randomString,
 	}
 	return c, nil
 }

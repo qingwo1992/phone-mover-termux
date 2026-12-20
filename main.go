@@ -326,6 +326,9 @@ func main() {
 	verified := false
 	verificationType := strings.ToLower(strings.TrimSpace(*encryptionType))
 	verificationType = strings.NewReplacer("-", "", "_", "").Replace(verificationType)
+	if verificationType == "" {
+		verificationType = "aesctr"
+	}
 	if *verifyRemote && verificationType == "aesctr" {
 		if err := client.VerifyRemote(ctx, remoteFile, info.Size()); err != nil {
 			fmt.Fprintln(os.Stderr, err)
