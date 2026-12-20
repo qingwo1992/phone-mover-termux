@@ -17,7 +17,7 @@ Termux 中的调用示例
 phone-mover upload \
   --input "$1" \
   --base-url 'http://192.168.1.15:8459' \
-  --username '在手机本地输入' \
+  --username-file "$HOME/.config/phone-mover/username" \
   --password-file "$HOME/.config/phone-mover/openlist-password" \
   --encryption-password-file "$HOME/.config/phone-mover/encryption-password" \
   --remote-path '/移动云盘192/encrypt/example.bin'
@@ -26,3 +26,5 @@ phone-mover upload \
 远端路径需要由调用脚本按项目约定生成。若需要兼容旧 mover 的文件名规则，可以继续调用仓库中的 `encrypt-tool name`，或后续把 `EncodeName` 接入此程序。
 
 密码文件应设置为 `chmod 600`。程序不会打印密码或 Authorization token。
+
+也可以使用仓库里的 `termux-upload.sh`。先设置 `OPENLIST_BASE_URL`，然后运行 `./termux-upload.sh INPUT REMOTE_PATH`。

@@ -238,9 +238,17 @@ func main() {
 	remote := fs.String("remote-path", "", "remote destination path")
 	wait := fs.Duration("task-timeout", 30*time.Minute, "upload task timeout")
 	fs.Parse(os.Args[2:])
-	if *base == "" || *username == "" || *passwordFile == "" || *remote == "" || (command == "upload" && (*input == "" || *encryptionPasswordFile == "")) {
+	usernameFile := fs.String("username-file", "", "file containing OpenList username")
+	if *base == "" || (*username == "" && *usernameFile == "") || *passwordFile == "" || *remote == "" || (command == "upload" && (*input == "" || *encryptionPasswordFile == "")) {
 		fs.Usage()
 		os.Exit(2)
+	}
+	if *usernameFile != "" {
+		*username, err = readSecret(*usernameFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	}
 	password, err := readSecret(*passwordFile)
 	if err != nil {
