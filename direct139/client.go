@@ -300,8 +300,8 @@ func uploadParts(ctx context.Context, httpClient *http.Client, content io.Reader
 
 func uploadPart(ctx context.Context, httpClient *http.Client, content io.Reader, size int64, uploadURL string) error {
 	parsed, err := url.Parse(uploadURL)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return fmt.Errorf("invalid upload URL")
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Hostname() == "" {
+		return fmt.Errorf("upload URL must use HTTPS")
 	}
 	counted := &countingReader{reader: io.LimitReader(content, size)}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, counted)

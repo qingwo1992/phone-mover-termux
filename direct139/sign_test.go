@@ -1,7 +1,11 @@
 package direct139
 
 import (
+	"bytes"
 	"encoding/base64"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 	"time"
@@ -53,5 +57,27 @@ func TestCleanRemotePath(t *testing.T) {
 		if _, err := cleanRemotePath(input); err == nil {
 			t.Fatalf("cleanRemotePath(%q) unexpectedly succeeded", input)
 		}
+	}
+}
+
+func TestUploadPartRequiresHTTPS(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	client := server.Client()
+	for _, uploadURL := range []string{
+		"http://example.test/upload",
+		"ftp://example.test/upload",
+		"/relative/upload",
+	} {
+		err := uploadPart(t.Context(), client, bytes.NewReader([]byte("data")), 4, uploadURL)
+		if err == nil {
+			t.Fatalf("uploadPart(%q) unexpectedly succeeded", uploadURL)
+		}
+	}
+	if err := uploadPart(t.Context(), client, io.LimitReader(bytes.NewReader([]byte("data")), 4), 4, server.URL+"/upload"); err != nil {
+		t.Fatalf("uploadPart(HTTPS) failed: %v", err)
 	}
 }
